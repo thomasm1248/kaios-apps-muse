@@ -1,0 +1,224 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=240, initial-scale=1">
+<title>Alarm Test</title>
+<link rel="manifest" href="manifest.webmanifest">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { width: 240px; height: 320px; overflow: hidden; background: #112233; color: #fff;
+         font-family: sans-serif; font-size: 16px; }
+  #app { height: 290px; padding: 10px; }
+  h1 { font-size: 20px; margin-bottom: 8px; }
+  #minutes { font-size: 44px; text-align: center; margin: 10px 0 2px; }
+  .hint { text-align: center; color: #aac; font-size: 13px; margin-bottom: 10px; }
+  #status { min-height: 36px; font-size: 14px; color: #ffd76a; margin-bottom: 8px; }
+  #list { list-style: none; font-size: 15px; }
+  #list li { padding: 4px 6px; }
+  #list li.sel { background: #2a4a6a; outline: 2px solid #ffd76a; }
+  #softkeys { height: 30px; background: #000; display: flex; justify-content: space-between;
+              align-items: center; padding: 0 8px; font-size: 14px; }
+  #ringing { display: none; position: absolute; top: 0; left: 0; width: 240px; height: 320px;
+             background: #aa0000; color: #fff; text-align: center; padding-top: 70px; }
+  #ringing .big { font-size: 40px; font-weight: bold; }
+  #ringing .sub { font-size: 16px; margin-top: 20px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Alarm Test</h1>
+  <div id="minutes">2 min</div>
+  <div class="hint">&#9664; &#9654; adjust &middot; Enter = set</div>
+  <div id="status">Ready.</div>
+  <ul id="list"></ul>
+</div>
+<div id="softkeys"><span id="sk-left">Set</span><span id="sk-center">OK</span><span id="sk-right">Cancel</span></div>
+<div id="ringing">
+  <div class="big">ALARM!</div>
+  <div class="sub" id="ringing-when"></div>
+  <div class="sub">Press Enter to stop</div>
+</div>
+<script>
+'use strict';
+var minutes = 2;
+var alarms = [];        // {id, date} as known to this page
+var sel = 0;
+var ringing = false;
+var audioCtx = null, beepTimer = null, vibrateTimer = null;
+
+var elMinutes = document.getElementById('minutes');
+var elStatus = document.getElementById('status');
+var elList = document.getElementById('list');
+
+function fmtTime(d) {
+  var h = d.getHours(), m = d.getMinutes();
+  var ap = h >= 12 ? 'PM' : 'AM';
+  h = h % 12; if (h === 0) h = 12;
+  return h + ':' + (m < 10 ? '0' : '') + m + ' ' + ap;
+}
+function setStatus(s) { elStatus.textContent = s; }
+
+function render() {
+  elMinutes.textContent = minutes + ' min';
+  elList.innerHTML = '';
+  if (!alarms.length) {
+    var li = document.createElement('li');
+    li.textContent = 'No alarms set';
+    elList.appendChild(li);
+    return;
+  }
+  alarms.forEach(function (a, i) {
+    var li = document.createElement('li');
+    li.textContent = fmtTime(new Date(a.date)) + '  (id ' + a.id + ')';
+    if (i === sel) li.className = 'sel';
+    elList.appendChild(li);
+  });
+}
+
+function alarmManager() {
+  return (navigator.b2g && navigator.b2g.alarmManager) || null;
+}
+
+function refreshAlarms() {
+  var am = alarmManager();
+  if (!am || !am.getAll) { render(); return; }
+  am.getAll().then(function (all) {
+    alarms = (all || []).map(function (a) {
+      return { id: a.id, date: new Date(a.date).getTime() };
+    }).sort(function (x, y) { return x.date - y.date; });
+    if (sel >= alarms.length) sel = Math.max(0, alarms.length - 1);
+    render();
+  }).catch(function (e) {
+    setStatus('getAll failed: ' + e);
+    render();
+  });
+}
+
+function setAlarm() {
+  var when = new Date(Date.now() + minutes * 60000);
+  var am = alarmManager();
+  if (!am) {
+    setStatus('No navigator.b2g.alarmManager here. In-page timer only.');
+    setTimeout(function () { startRinging(when); }, minutes * 60000);
+    alarms.push({ id: 'local', date: when.getTime() });
+    render();
+    return;
+  }
+  am.add({ date: when, data: { app: 'alarm-test', label: 'Alarm Test' },
+           ignoreTimezone: true })
+    .then(function (id) {
+      setStatus('Alarm set for ' + fmtTime(when) + '. Close the flip!');
+      try { localStorage.setItem('alarmTestFireAt', String(when.getTime())); } catch (e) {}
+      refreshAlarms();
+    })
+    .catch(function (e) { setStatus('add failed: ' + e); });
+}
+
+function cancelSelected() {
+  if (!alarms.length) { setStatus('Nothing to cancel.'); return; }
+  var a = alarms[sel];
+  var am = alarmManager();
+  if (!am || a.id === 'local') {
+    alarms.splice(sel, 1); sel = 0; render();
+    setStatus('Cancelled (local only).');
+    return;
+  }
+  am.remove(a.id).then(function () {
+    setStatus('Cancelled ' + fmtTime(new Date(a.date)) + '.');
+    refreshAlarms();
+  }).catch(function (e) { setStatus('remove failed: ' + e); });
+}
+
+// ---- Ringing: loud oscillator beeps + vibration, no audio file ----
+function beep() {
+  try {
+    if (!audioCtx) audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+    var t = audioCtx.currentTime;
+    [0, 0.25, 0.5].forEach(function (off) {
+      var osc = audioCtx.createOscillator();
+      var gain = audioCtx.createGain();
+      osc.type = 'square';
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.9, t + off);
+      gain.gain.setValueAtTime(0.0001, t + off + 0.2);
+      osc.connect(gain); gain.connect(audioCtx.destination);
+      osc.start(t + off); osc.stop(t + off + 0.22);
+    });
+  } catch (e) { /* audio may be blocked until a keypress; vibration still runs */ }
+}
+
+function startRinging(when) {
+  if (ringing) return;
+  ringing = true;
+  document.getElementById('ringing-when').textContent =
+    'Fired ' + fmtTime(when || new Date());
+  document.getElementById('ringing').style.display = 'block';
+  beep();
+  beepTimer = setInterval(beep, 1000);
+  if (navigator.vibrate) {
+    navigator.vibrate([500, 200, 500, 200, 500]);
+    vibrateTimer = setInterval(function () {
+      navigator.vibrate([500, 200, 500, 200, 500]);
+    }, 2000);
+  }
+  try { localStorage.removeItem('alarmTestFireAt'); } catch (e) {}
+}
+
+function stopRinging() {
+  ringing = false;
+  document.getElementById('ringing').style.display = 'none';
+  if (beepTimer) clearInterval(beepTimer);
+  if (vibrateTimer) clearInterval(vibrateTimer);
+  if (navigator.vibrate) navigator.vibrate(0);
+  setStatus('Alarm stopped.');
+  refreshAlarms();
+}
+
+// ---- Keys: D-pad + soft keys, no touch ----
+document.addEventListener('keydown', function (e) {
+  var k = e.key;
+  if (ringing) {
+    if (k === 'Enter' || k === 'SoftLeft' || k === 'SoftRight' || k === 'Backspace') {
+      e.preventDefault(); stopRinging();
+    }
+    return;
+  }
+  switch (k) {
+    case 'ArrowLeft':  minutes = Math.max(1, minutes - 1); render(); break;
+    case 'ArrowRight': minutes = Math.min(120, minutes + 1); render(); break;
+    case 'ArrowUp':    sel = Math.max(0, sel - 1); render(); break;
+    case 'ArrowDown':  sel = Math.min(Math.max(0, alarms.length - 1), sel + 1); render(); break;
+    case 'Enter': case 'SoftLeft': e.preventDefault(); setAlarm(); break;
+    case 'SoftRight': e.preventDefault(); cancelSelected(); break;
+    case '1': minutes = 1; render(); break;
+    case '2': minutes = 2; render(); break;
+    case '5': minutes = 5; render(); break;
+  }
+});
+
+// ---- Service worker + system-message subscription ----
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').then(function (reg) {
+    setStatus('SW registered. ' + (alarmManager() ? 'Alarm API present.' : 'No Alarm API.'));
+    if (reg.systemMessageManager && reg.systemMessageManager.subscribe) {
+      return reg.systemMessageManager.subscribe('alarm');
+    }
+  }).catch(function (e) { setStatus('SW/subscribe failed: ' + e); });
+
+  navigator.serviceWorker.addEventListener('message', function (e) {
+    if (e.data && e.data.type === 'alarm') startRinging(new Date());
+  });
+} else {
+  setStatus('No service worker support here.');
+}
+
+// Opened by the service worker after an alarm fired?
+if (/[?&]alarm=1/.test(location.search)) startRinging(new Date());
+
+refreshAlarms();
+render();
+</script>
+</body>
+</html>
